@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.22.0
+Fixes for the new Roblox update (0.749), which added a "system tray" mode: Roblox now keeps a hidden copy running after you close a game, can start with Windows, and passes new games to that copy instead of starting fresh.
+- **FastFlags, mods, FPS cap and graphics settings apply again.** The hidden tray copy grabbed every launch with the settings it started with, so Orbit's changes were ignored. Orbit now closes that idle copy before launching, so every game starts fresh with your settings.
+- **New setting: Let Roblox run in the background** (off by default). Off turns off Roblox's tray mode and its "launch at startup", so Roblox closes fully like before.
+- **Overlays, badge and crosshair line up with the game again.** They had been snapping to Roblox's invisible tray window.
+- **Session tracking stays on for the whole game.** One busy FPS file used to stop tracking, which closed the overlays and kept re-attaching every few seconds. Orbit also ignores the hidden copy when checking if Roblox is open, so the frame rate cap, Roblox updates and cleanup aren't stuck waiting.
+- **No more fake "Roblox crashed" or "Some game files failed to load".** Crash checks now look for a real crash dump; the crash handler always mentions "minidump" in its settings, which was being counted as a crash. Errors from a game's own sounds or images (like BedWars' locked sounds) no longer blame your mods.
+- **.mesh mods are skipped**, like Bloxstrap and Fishstrap now do, since Roblox treats swapped meshes as cheating. Any you already had are put back to normal.
+
 ## v2.21.2
 - **Fixed the fake "Roblox crashed" popup.** Orbit was asking to rejoin the last server whenever Roblox closed while you were in a game, including when you closed it yourself, switched games, or Orbit closed it. Now it only asks when Roblox really crashed: it exited with an error, wrote a crash dump, or logged a crash.
 

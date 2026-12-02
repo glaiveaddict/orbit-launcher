@@ -20,7 +20,7 @@ import webbrowser
 from pathlib import Path
 
 APP_NAME = "Orbit Launcher"
-APP_VERSION = "2.21.2"
+APP_VERSION = "2.22.0"
 APP_ID = "OrbitLauncher"
 LAUNCH_FLAG = "--orbit-launch"
 TOAST_FLAG = "--orbit-toast"
@@ -168,6 +168,7 @@ DEFAULT_SETTINGS = {
         "server_popup": True,
         "track_playtime": True,
         "crash_rejoin": True,
+        "roblox_tray": False,
         "server_badge": True,
         "badge_pos": "Top right",
         "badge_size": "Small",
@@ -719,6 +720,13 @@ def sync_mods(version_dir, folder=None, overrides=None):
     overrides = {k: Path(v) for k, v in (overrides or {}).items() if v and Path(v).exists()}
     if overrides:
         current = sorted(set(current) | set(overrides))
+    # Bloxstrap and Fishstrap stopped allowing .mesh mods for the player (Nov 2026): swapped character and
+    # object meshes can change hitboxes, which Roblox treats as cheating. Orbit skips them too and puts back
+    # any it applied before.
+    meshes = [r for r in current if str(r).lower().endswith(".mesh")]
+    if meshes:
+        current = [r for r in current if r not in meshes]
+        log(f"Skipped {len(meshes)} .mesh mod file(s); Roblox doesn't allow modded meshes")
 
     for rel in old:
         if rel in current:
@@ -1289,10 +1297,208 @@ def raise_own_priority():
             pass
 
 
+ROBLOX_EXE = "RobloxPlayerBeta.exe"
+TRAY_MIN_AGE = 20
+
+
+def _roblox_windows(pids=None):
+    """Visible "Roblox" windows as [(hwnd, pid)].
+
+    Since Roblox 0.748/0.749, Roblox can stay open in the system tray after you close a game, with a hidden window
+    that has the same "Roblox" title. Only windows you can actually see count, so Orbit doesn't treat that
+    background copy as a game that's still running or line its overlays up with an invisible window."""
+    if not IS_WINDOWS:
+        return []
+    pids = set(pids_named(ROBLOX_EXE) if pids is None else pids)
+    if not pids:
+        return []
+    out = []
+    try:
+        u = ctypes.WinDLL("user32")
+        WNDENUM = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        u.EnumWindows.argtypes = [WNDENUM, ctypes.c_void_p]
+        u.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        u.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        u.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        try:
+            dwm = ctypes.WinDLL("dwmapi")
+            dwm.DwmGetWindowAttribute.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong]
+        except OSError:
+            dwm = None
+        buf = ctypes.create_unicode_buffer(64)
+
+        def cb(hwnd, _):
+            pid = ctypes.c_ulong()
+            u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value in pids and u.IsWindowVisible(hwnd):
+                u.GetWindowTextW(hwnd, buf, 64)
+                if buf.value == "Roblox":
+                    cloaked = ctypes.c_int(0)
+                    if dwm is not None:
+                        try:
+                            dwm.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+                        except OSError:
+                            cloaked.value = 0
+                    if not cloaked.value:
+                        out.append((hwnd, pid.value))
+            return True
+        u.EnumWindows(WNDENUM(cb), None)
+    except Exception:
+        return []
+    return out
+
+
+_HWND_CACHE = {"at": 0.0, "hwnd": None}
+
+
+def roblox_hwnd():
+    """The Roblox game window (the one in front if there are several), or None. Overlays ask many times a second,
+    so the answer is reused for a moment."""
+    if time.time() - _HWND_CACHE["at"] < 1.0:
+        return _HWND_CACHE["hwnd"]
+    hwnd = _find_roblox_hwnd()
+    _HWND_CACHE.update(at=time.time(), hwnd=hwnd)
+    return hwnd
+
+
+def _find_roblox_hwnd():
+    pids = pids_named(ROBLOX_EXE) if IS_WINDOWS else []
+    if not pids:
+        # No Roblox process at all (previews and tests): any window titled "Roblox", like before.
+        try:
+            u = ctypes.WinDLL("user32")
+            u.FindWindowW.restype = ctypes.c_void_p
+            u.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+            return u.FindWindowW(None, "Roblox") or None
+        except Exception:
+            return None
+    wins = _roblox_windows(pids)
+    if not wins:
+        return None
+    try:
+        u = ctypes.WinDLL("user32")
+        u.GetForegroundWindow.restype = ctypes.c_void_p
+        fg = u.GetForegroundWindow()
+        for hwnd, _ in wins:
+            if hwnd == fg:
+                return hwnd
+    except Exception:
+        pass
+    return wins[0][0]
+
+
+def process_age(pid):
+    """Seconds since the process started, or None if Windows won't say."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        k32, h = _open_process(pid, 0x1000)
+        if not h:
+            return None
+        k32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        t = [ctypes.c_ulonglong() for _ in range(4)]
+        ok = k32.GetProcessTimes(h, *[ctypes.byref(x) for x in t])
+        k32.CloseHandle(h)
+        if not ok or not t[0].value:
+            return None
+        return max(0.0, time.time() - (t[0].value / 1e7 - 11644473600))
+    except Exception:
+        return None
+
+
+def roblox_tray_pids(min_age=TRAY_MIN_AGE):
+    """Roblox copies sitting in the system tray: no visible window and not just starting up."""
+    pids = pids_named(ROBLOX_EXE) if IS_WINDOWS else []
+    if not pids:
+        return []
+    shown = {pid for _, pid in _roblox_windows(pids)}
+    return [pid for pid in pids if pid not in shown and (process_age(pid) or 0) >= min_age]
+
+
 def roblox_running():
+    """True while a Roblox game window is open (or Roblox is still starting up).
+
+    A copy parked in the system tray doesn't count: it isn't a game, and counting it kept Orbit's overlays,
+    frame rate cap, mod updates and Roblox updates waiting forever."""
     if not IS_WINDOWS:
         return False
-    return bool(pids_named("RobloxPlayerBeta.exe"))
+    pids = pids_named(ROBLOX_EXE)
+    if not pids:
+        return False
+    if _roblox_windows(pids):
+        return True
+    return any((process_age(pid) or 0) < TRAY_MIN_AGE for pid in pids)
+
+
+def roblox_open_at_all():
+    """True if any Roblox process is open, including a background tray copy."""
+    return IS_WINDOWS and bool(pids_named(ROBLOX_EXE))
+
+
+def stop_roblox_tray(reason, min_age=TRAY_MIN_AGE):
+    """Closes Roblox copies waiting in the system tray. They're idle, but a tray copy grabs the next game you
+    launch and keeps the settings it started with, so Orbit's FastFlags, mods and FPS cap wouldn't apply."""
+    pids = roblox_tray_pids(min_age)
+    for pid in pids:
+        kill_tree(pid)
+    if pids:
+        for _ in range(20):
+            if not any(p in pids for p in pids_named(ROBLOX_EXE)):
+                break
+            time.sleep(0.1)
+        log(f"Closed Roblox's background tray copy ({reason})")
+    return bool(pids)
+
+
+ROBLOX_APPSTORAGE = LOCALAPPDATA / "Roblox" / "LocalStorage" / "appStorage.json"
+
+
+def set_roblox_tray_prefs(settings):
+    """Applies "Let Roblox run in the background". Off (the default) turns off Roblox's own tray mode and its
+    "launch at startup", the way Roblox worked before. Only touches files while no Roblox is open, since Roblox
+    rewrites its app storage when it closes."""
+    if not IS_WINDOWS or roblox_open_at_all():
+        return False
+    keep = bool((settings.get("session") or {}).get("roblox_tray"))
+    want = "true" if keep else "false"
+    changed = False
+    try:
+        if ROBLOX_APPSTORAGE.exists():
+            data = json.loads(ROBLOX_APPSTORAGE.read_text(encoding="utf-8", errors="ignore") or "{}")
+            if isinstance(data, dict):
+                new = dict(data)
+                if not keep or "MinimizeToTray" in new:
+                    new["MinimizeToTray"] = want
+                if not keep or "LaunchAtStartup" in new:
+                    new["LaunchAtStartup"] = want
+                if new != data:
+                    tmp = ROBLOX_APPSTORAGE.with_name(ROBLOX_APPSTORAGE.name + ".orbit.tmp")
+                    tmp.write_text(json.dumps(new, ensure_ascii=False), encoding="utf-8")
+                    os.replace(tmp, ROBLOX_APPSTORAGE)
+                    changed = True
+    except (OSError, ValueError) as e:
+        log(f"Couldn't update Roblox's tray setting: {e}")
+    if not keep:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+                names, i = [], 0
+                while True:
+                    try:
+                        name, value, _ = winreg.EnumValue(k, i)
+                    except OSError:
+                        break
+                    if ROBLOX_EXE.lower() in str(value).lower():
+                        names.append(name)
+                    i += 1
+            for name in names:
+                _reg_del(RUN_KEY, name)
+                changed = True
+        except OSError:
+            pass
+    if changed:
+        log("Roblox tray mode " + ("left on" if keep else "turned off: Roblox closes fully and doesn't start with Windows"))
+    return changed
 
 
 def our_command(exe=None):
@@ -1413,7 +1619,7 @@ class WindowIcon:
     def apply(self):
         if not self.big:
             return
-        hwnd = self.user32.FindWindowW(None, "Roblox")
+        hwnd = roblox_hwnd()
         if hwnd:
             self.user32.PostMessageW(hwnd, self.WM_SETICON, 1, self.big)
             self.user32.PostMessageW(hwnd, self.WM_SETICON, 0, self.small or self.big)
@@ -2052,7 +2258,9 @@ class SessionMonitor:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             return False
-        handoff = "Deeplinking NoReload!" in text
+        # "Deeplinking NoReload!" (old) or "WebPlay NoReload with Tray only!" (0.749+): this copy only passed the
+        # game to a Roblox that was already open and then quit, so its log will never show the game.
+        handoff = bool(re.search(r"NoReload[^\n:]*!", text))
         if handoff or "SingleSurfaceApp" in text or "Joining game" in text:
             cache[path] = handoff
         return handoff
@@ -2176,14 +2384,21 @@ class SessionMonitor:
                 if time.time() - last_check < 3:
                     continue
                 last_check = time.time()
-                if self.icon:
-                    self.icon.apply()
-                self.boost.tick()
-                self.check_break()
-                self.check_daily()
-                self.check_bedtime()
-                if getattr(self, "fps", None):
-                    self.fps.poll(self.game)
+                for job in (self.icon.apply if self.icon else None, self.boost.tick, self.check_break,
+                            self.check_daily, self.check_bedtime,
+                            (lambda: self.fps.poll(self.game)) if getattr(self, "fps", None) else None):
+                    if job is None:
+                        continue
+                    try:
+                        job()
+                    except Exception as e:
+                        # Before 2.22 a single error here (like the FPS file being busy) ended session tracking,
+                        # which closed the overlays and looked like Roblox had closed.
+                        key = getattr(job, "__name__", "job")
+                        seen = self.__dict__.setdefault("_job_errors", set())
+                        if key not in seen:
+                            seen.add(key)
+                            log(f"Session feature error ({key}): {e}")
                 newer = self._newest_log()
                 try:
                     current_mtime = log_path.stat().st_mtime
@@ -2199,7 +2414,11 @@ class SessionMonitor:
                     log("A newer Orbit launch took over session tracking")
                     self.handed_over = True
                     break
-                not_running = 0 if roblox_running() else not_running + 1
+                # A game hidden in the tray still counts while its log keeps moving (Roblox writes to it at
+                # least every 2 minutes); an idle tray copy with a stale log doesn't.
+                alive = roblox_running() or (self.game is not None and roblox_open_at_all()
+                                             and time.time() - current_mtime < 150)
+                not_running = 0 if alive else not_running + 1
                 if not_running >= 3:
                     break
         finally:
@@ -2298,6 +2517,11 @@ def start_roblox(settings, uri):
         webbrowser.open("https://www.roblox.com/download")
         return None
     place_id = place_id_from_uri(uri)
+    try:
+        stop_roblox_tray("so this launch gets Orbit's settings")
+        set_roblox_tray_prefs(settings)
+    except Exception as e:
+        log(f"Tray check failed: {e}")
     try:
         apply_all(settings, players[0], place_id)
     except Exception as e:
@@ -2426,6 +2650,13 @@ class AutoAttach:
                     write_gbs(load_settings().get("performance") or {})
             except Exception as e:
                 log(f"Frame rate cap check failed: {e}")
+            try:
+                st = load_settings()
+                if IS_WINDOWS and not (st.get("session") or {}).get("roblox_tray") and not monitor_active():
+                    stop_roblox_tray("Roblox's tray mode is off in Orbit")
+                set_roblox_tray_prefs(st)
+            except Exception as e:
+                log(f"Tray check failed: {e}")
         if time.time() - getattr(self, "last_predownload", 0) > 20 * 60 and not roblox_running():
             self.last_predownload = time.time()
             threading.Thread(target=predownload_roblox, daemon=True).start()
@@ -3082,7 +3313,9 @@ def path_size(p):
 
 
 def repair(kind, settings):
-    if kind in ("cache", "reinstall") and roblox_running():
+    if kind in ("cache", "reinstall"):
+        stop_roblox_tray("repairing Roblox")
+    if kind in ("cache", "reinstall") and roblox_open_at_all():
         raise OSError("Close Roblox first, then try again.")
     if kind == "cache":
         freed = 0
@@ -3146,7 +3379,8 @@ CRASH_PATTERNS = [
      "memory", "Roblox ran out of memory", "Close other apps (browsers use a lot), or turn on FPS Boost to lower texture quality."),
     (re.compile(r"Vulkan.*(?:fail|error)|vkCreate\w+ failed", re.I),
      "vulkan", "Vulkan failed to start", "Set Graphics API back to Auto or Direct3D 11 in FastFlags."),
-    (re.compile(r"Failed to load (?:texture|sound|font|mesh)|ContentProvider.*failed", re.I),
+    (re.compile(r"^(?!.*(?:CreatorError|does not have permission|Requester|rbxassetid|http)).*"
+                r"(?:Failed to load (?:texture|sound|font|mesh)|ContentProvider.*failed)", re.I | re.M),
      "content", "Some game files failed to load", "If you use mods, turn them off on the Mods page and try again."),
 ]
 
@@ -3163,15 +3397,36 @@ def crash_handler_logs(since):
         return []
 
 
-def crash_handler_saw_crash(path):
+CRASH_DUMP_DIR = ROBLOX_LOGS / "crashes"
+
+
+def new_crash_dumps(since):
+    """Crash dumps Roblox's crash handler saved after `since` (logs/crashes/reports/*.dmp)."""
+    try:
+        if not CRASH_DUMP_DIR.is_dir():
+            return []
+        return [p for p in CRASH_DUMP_DIR.rglob("*.dmp") if p.stat().st_mtime > since]
+    except OSError:
+        return []
+
+
+def crash_handler_saw_crash(path, since=None):
     """Roblox's crash handler starts (and writes a log) with every game, so the file existing proves nothing.
-    It only means a crash if the handler actually wrote or uploaded a crash dump."""
+    Its command line always mentions "minidump" too, so words alone aren't proof either: only a dump file saved
+    after the game started, or a log line about writing one, counts."""
+    if since is not None and new_crash_dumps(since):
+        return True
     try:
         with open(path, "rb") as f:
-            text = f.read(2_000_000).decode("utf-8", "ignore").lower()
+            lines = f.read(2_000_000).decode("utf-8", "ignore").lower().splitlines()
     except OSError:
         return False
-    return any(w in text for w in ("minidump", ".dmp", "dump written", "writing dump", "crash dump", "uploading dump", "dumpfile"))
+    for line in lines:
+        if "--" in line or "http" in line or "annotation" in line:
+            continue
+        if any(w in line for w in ("dump written", "writing dump", "wrote dump", "dump saved", "crash dump", "uploading dump")):
+            return True
+    return False
 
 
 def roblox_exit_was_crash(log_path, launch_time):
@@ -3192,9 +3447,9 @@ def roblox_exit_was_crash(log_path, launch_time):
             code = None
     if code is not None and code != 0 and time.time() - (LAST_ROBLOX or {}).get("at", 0) > 20:
         # Exit codes like 0xC0000005 (access violation) mean the game process died.
-        if code not in (1, 0xFFFFFFFF, -1) or any(crash_handler_saw_crash(p) for p in crash_handler_logs(launch_time)):
+        if code not in (1, 0xFFFFFFFF, -1) or new_crash_dumps(launch_time):
             return True, f"exit code {code if code < 0 else hex(code)}"
-    if any(crash_handler_saw_crash(p) for p in crash_handler_logs(launch_time)):
+    if new_crash_dumps(launch_time) or any(crash_handler_saw_crash(p) for p in crash_handler_logs(launch_time)):
         return True, "crash dump written"
     # Only the last part of the log counts: a warning from an hour ago didn't end the session.
     tail = ""
@@ -3220,7 +3475,7 @@ def diagnose_exit(log_path, launch_time):
     for rx, kind, title, tip in CRASH_PATTERNS:
         if rx.search(text):
             return {"kind": kind, "title": title, "tip": tip}
-    crash_logs = [p for p in crash_handler_logs(launch_time) if crash_handler_saw_crash(p)]
+    crash_logs = new_crash_dumps(launch_time) or [p for p in crash_handler_logs(launch_time) if crash_handler_saw_crash(p)]
     codes = [int(c) for c in DISCONNECT_RE.findall(text[-60_000:]) if int(c) not in IGNORED_CODES]
     if codes and not crash_logs:
         return None
@@ -4020,6 +4275,7 @@ REPLAY_DIR = DATA_DIR / "replay"
 
 
 def close_roblox(reason):
+    stop_roblox_tray(reason, min_age=0)
     pids = pids_named("RobloxPlayerBeta.exe")
     if not pids:
         return
@@ -4290,11 +4546,23 @@ class FpsTracker:
         return False
 
     def poll(self, game):
+        if self.proc is not None and self.proc.poll() is not None and getattr(self, "restarts", 0) < 3 \
+                and time.time() - getattr(self, "restarted_at", 0) > 30 and roblox_running():
+            self.restarts = getattr(self, "restarts", 0) + 1
+            self.restarted_at = time.time()
+            log("PresentMon stopped while Roblox is still open; restarting FPS tracking")
+            self.pos, self.cols = 0, None
+            if not self.start():
+                self.proc = None
+            return
         if not self.csv or not self.csv.exists():
             return
-        with open(self.csv, "rb") as f:
-            f.seek(self.pos)
-            chunk = f.read()
+        try:
+            with open(self.csv, "rb") as f:
+                f.seek(self.pos)
+                chunk = f.read()
+        except OSError:
+            return
         cut = chunk.rfind(b"\n")
         if cut < 0:
             return
@@ -4802,7 +5070,9 @@ def storage_report():
 
 
 def clean_storage(cat):
-    if cat in ("old_versions", "cache") and roblox_running():
+    if cat in ("old_versions", "cache"):
+        stop_roblox_tray("cleaning up Roblox files")
+    if cat in ("old_versions", "cache") and roblox_open_at_all():
         raise OSError("Close Roblox first.")
     freed = 0
     if cat == "old_versions":
@@ -6522,7 +6792,7 @@ def premium_reminder():
 def auto_clean():
     if not (load_settings().get("storage") or {}).get("auto_clean"):
         return
-    for cat in ("logs", "orbit_temp") + (() if roblox_running() else ("old_versions",)):
+    for cat in ("logs", "orbit_temp") + (() if roblox_open_at_all() else ("old_versions",)):
         try:
             clean_storage(cat)
         except Exception as e:
@@ -7472,16 +7742,17 @@ def _rbx_refresh_active(idx):
 
 
 def _rbx_require_closed(close):
-    if not roblox_running():
+    stop_roblox_tray("switching Roblox accounts")
+    if not roblox_open_at_all():
         return
     if not close:
         raise RuntimeError("running")
     close_roblox("switching Roblox accounts")
     for _ in range(40):
-        if not roblox_running():
+        if not roblox_open_at_all():
             break
         time.sleep(0.25)
-    if roblox_running():
+    if roblox_open_at_all():
         raise ValueError("Roblox is still closing. Try again in a few seconds.")
     time.sleep(0.6)
 
@@ -8565,7 +8836,7 @@ def roblox_rect():
         u = ctypes.windll.user32
         u.FindWindowW.restype = ctypes.c_void_p
         u.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
-        hwnd = u.FindWindowW(None, "Roblox")
+        hwnd = roblox_hwnd()
         if not hwnd or u.IsIconic(ctypes.c_void_p(hwnd)):
             return None
 
@@ -8587,7 +8858,7 @@ def roblox_client_center():
         u = ctypes.windll.user32
         u.FindWindowW.restype = ctypes.c_void_p
         u.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
-        hwnd = u.FindWindowW(None, "Roblox")
+        hwnd = roblox_hwnd()
         if not hwnd or u.IsIconic(ctypes.c_void_p(hwnd)):
             return None
 

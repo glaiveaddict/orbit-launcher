@@ -228,6 +228,9 @@ jobs:
           cp = subprocess.Popen([sys.executable, "orbit_launcher.py", ol.TOAST_FLAG, "crosshair", "", ol.CROSS_FLAG], env=dict(os.environ, ORBIT_BADGE_ALWAYS="1"))
           for _ in range(100): fake.update(); time.sleep(0.05)
           c = ol.roblox_client_center(); alive = cp.poll() is None
+          age = ol.process_age(os.getpid())
+          print("CHECK tray helpers:", "age", age, "windows", ol._roblox_windows(), "hwnd", bool(ol.roblox_hwnd()), "running", ol.roblox_running(), "tray", ol.roblox_tray_pids())
+          ok &= age is not None and 0 <= age < 3600 and ol._roblox_windows() == [] and bool(ol.roblox_hwnd()) and not ol.roblox_running()
           cw, chh, cdata = ol.capture_rect((c[0] - 70, c[1] - 70, c[0] + 70, c[1] + 70))
           cols = {bytes(cdata[i:i + 3]) for i in range(0, len(cdata), 4)}
           logtxt = ol.LOG_FILE.read_text(encoding="utf-8", errors="ignore")
